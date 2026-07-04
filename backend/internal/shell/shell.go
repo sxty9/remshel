@@ -69,11 +69,17 @@ type Session struct {
 }
 
 // Start launches username's login shell on a fresh PTY, as that user, via
-// `sudo -n -u <user> -- /usr/local/sbin/remshel-login`. No shell path is passed, so
-// remshel cannot be coerced into running anything but the wrapper. username MUST come
-// from the authenticated session.
-func Start(username string) (*Session, error) {
-	cmd := exec.Command("sudo", "-n", "-u", username, "--", loginWrapper)
+// `sudo -n -u <user> -- /usr/local/sbin/remshel-login [cwd]`. No shell path is passed, so
+// remshel cannot be coerced into running anything but the wrapper. username MUST come from
+// the authenticated session. cwd, when non-empty, asks the wrapper to start the shell in
+// that directory; the wrapper independently re-checks it is a directory owned by the user,
+// so a bad cwd only ever falls back to $HOME. Pass "" for the standalone $HOME behaviour.
+func Start(username, cwd string) (*Session, error) {
+	args := []string{"-n", "-u", username, "--", loginWrapper}
+	if cwd != "" {
+		args = append(args, cwd)
+	}
+	cmd := exec.Command("sudo", args...)
 	// sudo resets the environment (env_reset); the wrapper sets the real login env for
 	// the target user. We only seed sudo's own minimal env.
 	cmd.Env = []string{
@@ -85,6 +91,39 @@ func Start(username string) (*Session, error) {
 		return nil, err
 	}
 	return &Session{cmd: cmd, Ptmx: ptmx}, nil
+}
+
+// allowedCwdRoots is the daemon-side policy allowlist: directory prefixes under which a
+// provider may request the shell start, read from REMSHEL_ALLOWED_CWD_ROOTS (colon-list).
+// Empty ⇒ no external cwd is permitted, so standalone remshel only ever opens $HOME.
+func allowedCwdRoots() []string {
+	raw := os.Getenv("REMSHEL_ALLOWED_CWD_ROOTS")
+	if raw == "" {
+		return nil
+	}
+	var roots []string
+	for _, p := range strings.Split(raw, ":") {
+		if p = strings.TrimSpace(p); p != "" {
+			roots = append(roots, filepath.Clean(p))
+		}
+	}
+	return roots
+}
+
+// CwdAllowed reports whether cwd is an absolute, clean path under one of the configured
+// allowlist roots. This is the daemon-side policy gate; the remshel-login wrapper adds an
+// independent per-user ownership check at the privilege boundary — both must pass.
+func CwdAllowed(cwd string) bool {
+	if cwd == "" || !filepath.IsAbs(cwd) {
+		return false
+	}
+	clean := filepath.Clean(cwd)
+	for _, root := range allowedCwdRoots() {
+		if clean == root || strings.HasPrefix(clean, root+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Resize sets the PTY window size.

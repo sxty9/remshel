@@ -115,13 +115,21 @@ func (s *Server) pty(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Optional start directory (e.g. a DevLab project workspace). Honoured only when it is
+	// under an allowlisted root (REMSHEL_ALLOWED_CWD_ROOTS); otherwise we fall back to $HOME
+	// rather than reveal which paths are permitted. The wrapper re-checks ownership as the user.
+	cwd := r.URL.Query().Get("cwd")
+	if cwd != "" && !shell.CwdAllowed(cwd) {
+		cwd = ""
+	}
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return // upgrader already responded (e.g. cross-origin rejected)
 	}
 	defer conn.Close()
 
-	sess, err := shell.Start(u.Username)
+	sess, err := shell.Start(u.Username, cwd)
 	if err != nil {
 		log.Printf("remshel: start shell for %s failed: %v", u.Username, err)
 		_ = conn.WriteMessage(websocket.TextMessage, ctrl("error", "Could not start the shell"))
