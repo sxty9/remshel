@@ -5,12 +5,12 @@
     {
       "id": "shell",
       "label": "Remote Shell",
-      "description": "Zugang zur Remote-Shell. Die Shell läuft mit genau den Linux-Rechten des jeweiligen Benutzers.",
+      "description": "Access to the remote shell. The shell runs with exactly the Linux rights of the respective user.",
       "permissions": [
         {
           "id": "access",
-          "label": "Shell-Freigabe",
-          "description": "Erlaubt eine Remote-Shell im Browser. Quelle der Wahrheit ist die Linux-Login-Shell des Benutzers: an = echte Shell (/bin/bash), aus = nologin. Standardmäßig aktiviert.",
+          "label": "Shell access",
+          "description": "Allows a remote shell in the browser. The source of truth is the user's Linux login shell: on = real shell (/bin/bash), off = nologin. Enabled by default.",
           "type": "shell",
           "shell": "/bin/bash",
           "default": true,
