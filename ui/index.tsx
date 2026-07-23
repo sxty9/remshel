@@ -1,5 +1,6 @@
 import { TerminalIcon, type HolisticUser, type ServicePlugin } from '@holistic/ui';
 import { Console } from './Console';
+import './i18n';
 
 // Visible only to users who actually have shell access. remshel's right is the user's Linux
 // login shell — a shell-type right with NO backing group — surfaced on the user as
