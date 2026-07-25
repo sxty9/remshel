@@ -14,11 +14,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"remshel/internal/api"
 	"remshel/internal/auth"
+	"remshel/internal/shell"
 )
 
 func main() {
@@ -33,8 +35,13 @@ func main() {
 	// unit sets REMSHEL_ADMIN_GROUP; the verifier defaults to "sudo" when it is empty.
 	v := auth.NewVerifier(secret, os.Getenv("REMSHEL_ADMIN_GROUP"))
 
+	// The manager owns every live shell session. Sessions outlive their WebSocket (so the
+	// dashboard can have tabs, and keep them across a service switch) but never outlive the
+	// daemon: a shell must not run on without the recorder that is auditing it.
+	mgr := shell.NewManager(stateDir())
+
 	srv := &http.Server{
-		Handler:           api.New(v).Handler(),
+		Handler:           api.New(v, mgr).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -57,5 +64,21 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
+	// Shutdown does not touch hijacked connections, so it closes no WebSocket and ends no
+	// shell. The manager does both, and gives every transcript its end marker.
+	mgr.Shutdown()
 	log.Print("remsheld stopped")
+}
+
+// stateDir is where the audit transcripts live: the systemd StateDirectory
+// (/var/lib/remshel), owned by the service account and unreadable to session users.
+func stateDir() string {
+	dir := os.Getenv("STATE_DIRECTORY")
+	if dir == "" {
+		dir = "/var/lib/remshel"
+	}
+	if i := strings.IndexByte(dir, ':'); i >= 0 { // systemd may pass a colon-list
+		dir = dir[:i]
+	}
+	return dir
 }
