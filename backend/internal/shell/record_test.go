@@ -93,6 +93,59 @@ func TestRecorderSealedOnce(t *testing.T) {
 	}
 }
 
+// A filename collision (same-instant sessions on a coarse clock) must never clobber or share a
+// file: each open returns a distinct, freshly-created path, so the retry disambiguates instead
+// of refusing a valid session.
+func TestOpenUniqueTranscriptCollision(t *testing.T) {
+	dir := t.TempDir()
+	const base = "20060102T150405.000000000Z"
+	seen := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		f, full, err := openUniqueTranscript(dir, base)
+		if err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+		if seen[full] {
+			t.Fatalf("attempt %d reused path %s", i, full)
+		}
+		seen[full] = true
+		if _, err := f.WriteString("x\n"); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+		f.Close()
+	}
+	if len(seen) != 5 {
+		t.Fatalf("want 5 distinct transcripts, got %d", len(seen))
+	}
+}
+
+// Two sessions for the same user must land in distinct, independently well-formed transcripts:
+// the pool is private per session, never shared.
+func TestRecorderUniquePerSession(t *testing.T) {
+	dir := t.TempDir()
+	r1, err := NewRecorder(dir, "tester", "/bin/bash", 24, 80)
+	if err != nil {
+		t.Fatalf("recorder 1: %v", err)
+	}
+	r2, err := NewRecorder(dir, "tester", "/bin/bash", 24, 80)
+	if err != nil {
+		t.Fatalf("recorder 2: %v", err)
+	}
+	if r1.Path() == r2.Path() {
+		t.Fatalf("both sessions share the same transcript path %s", r1.Path())
+	}
+	r1.Event("o", []byte("one"))
+	r2.Event("o", []byte("two"))
+	r1.Close()
+	r2.Close()
+	for _, r := range []*Recorder{r1, r2} {
+		recs := readRecords(t, r.Path())
+		if recs[0]["type"] != "header" || recs[len(recs)-1]["type"] != "end" {
+			t.Errorf("transcript %s not well-formed: %v", r.Path(), recs)
+		}
+	}
+}
+
 // Concurrent writers must produce only whole records with non-decreasing timestamps:
 // "stamp + append" is one atomic step, so file order equals timestamp order.
 func TestRecorderConcurrentAtomicAppends(t *testing.T) {

@@ -3,6 +3,7 @@ package shell
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,12 +51,13 @@ func NewRecorder(stateDir, username, shell string, rows, cols uint16) (*Recorder
 		return nil, err
 	}
 	start := time.Now()
-	// Nanosecond timestamp keeps filenames unique even for back-to-back sessions.
-	fname := start.UTC().Format("20060102T150405.000000000Z") + ".jsonl"
-	full := filepath.Join(udir, fname)
-	// O_APPEND makes every record land atomically at end-of-file (kernel-enforced);
-	// O_EXCL guarantees a fresh file so the append log never inherits stale bytes.
-	f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_EXCL|os.O_APPEND, 0o600)
+	// Each session gets its OWN transcript — a single-writer, unshared pool, which is what
+	// makes every append atomic (one writer, one file). The nanosecond timestamp names it; on
+	// a coarse system clock two back-to-back sessions for the same user can still hash to the
+	// same instant, so we disambiguate on collision rather than refuse an otherwise-valid
+	// session (the audit itself has not failed).
+	base := start.UTC().Format("20060102T150405.000000000Z")
+	f, full, err := openUniqueTranscript(udir, base)
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +72,31 @@ func NewRecorder(stateDir, username, shell string, rows, cols uint16) (*Recorder
 		"startedAt": start.UTC().Format(time.RFC3339Nano),
 	})
 	return r, nil
+}
+
+// openUniqueTranscript opens a fresh, exclusively-created transcript "<base>.jsonl" in dir,
+// returning the open file and its full path. O_EXCL guarantees a brand-new file so the append
+// log never inherits stale bytes; O_APPEND makes every later record land atomically at
+// end-of-file. If that name already exists (a rare same-nanosecond collision on a coarse
+// clock), it retries with "<base>-1.jsonl", "<base>-2.jsonl", … so every session still gets
+// its own private pool and no session ever clobbers or shares another's transcript.
+func openUniqueTranscript(dir, base string) (*os.File, string, error) {
+	const maxAttempts = 1000
+	for i := 0; i < maxAttempts; i++ {
+		name := base
+		if i > 0 {
+			name = fmt.Sprintf("%s-%d", base, i)
+		}
+		full := filepath.Join(dir, name+".jsonl")
+		f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_EXCL|os.O_APPEND, 0o600)
+		if err == nil {
+			return f, full, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("no unique transcript name available in %s for %q", dir, base)
 }
 
 // Event records a chunk of session I/O. dir is "i" (to the shell) or "o" (from it).
@@ -129,5 +156,8 @@ func (r *Recorder) writeLocked(v any) {
 	if err != nil {
 		return
 	}
-	_, _ = fmt.Fprintf(r.f, "%s\n", b)
+	// One record == one Write of the whole JSON line (newline included). Under r.mu, with a
+	// single writer per file, that append is atomic: every line lands whole at end-of-file,
+	// no torn or interleaved record is ever observable.
+	_, _ = r.f.Write(append(b, '\n'))
 }
