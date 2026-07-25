@@ -1,14 +1,21 @@
 #!/bin/bash
-# remshel-login — exec the INVOKING user's own login shell, as a login shell.
+# remshel-login [cwd] — exec the INVOKING user's own login shell, as a login shell,
+# optionally starting in a validated working directory.
 #
-# Invoked ONLY as:  sudo -n -u <holistic user> /usr/local/sbin/remshel-login
-# sudoers restricts the run-as set to %smbusers and pins the command to this script
-# with NO arguments, so remshel can never run anything else or become anyone else.
-# Identity comes solely from sudo's -u (which remshel sets to the authenticated user);
-# this script takes no username and trusts only its own resolved /etc/passwd entry.
+# Invoked ONLY as:  sudo -n -u <holistic user> /usr/local/sbin/remshel-login [cwd]
+# sudoers restricts the run-as set to the holistic users group(s) and pins the command to
+# this script (with at most a single cwd argument). Identity comes solely from sudo's -u
+# (which remshel sets to the authenticated user); this script takes no username and trusts
+# only its own resolved /etc/passwd entry.
 #
 # The login shell in /etc/passwd is the single source of truth for shell access:
 # a nologin/false shell is refused here too (defence in depth with the daemon).
+#
+# The optional [cwd] lets a provider (e.g. DevLab) open the shell inside a project
+# workspace instead of $HOME. It is honoured ONLY if it is an absolute path to an existing
+# directory OWNED BY the invoking user — an ownership check at the privilege boundary that
+# a compromised caller cannot spoof (the daemon separately restricts it to an allowlisted
+# root). Anything else silently falls back to $HOME, so standalone remshel is unchanged.
 set -eu
 
 user="$(id -un)"
@@ -27,7 +34,27 @@ export USER="$user"
 export LOGNAME="$user"
 export SHELL="$sh"
 export TERM="${TERM:-xterm-256color}"
-cd "$HOME" 2>/dev/null || cd /
+
+# Resolve the start directory. Default is $HOME (standalone behaviour). An explicit cwd is
+# accepted only when absolute, real, a directory, and owned by THIS user — `-O` is true only
+# when the target exists AND is owned by the effective UID (which is the target user here),
+# so it cannot be pointed at another user's or a system directory.
+start="$home"
+cwd="${1:-}"
+if [ -n "$cwd" ]; then
+  case "$cwd" in
+    /*)
+      real="$(realpath -e -- "$cwd" 2>/dev/null || true)"
+      if [ -n "$real" ] && [ -d "$real" ] && [ -O "$real" ]; then
+        start="$real"
+      else
+        echo "remshel-login: ignoring cwd (not a directory owned by $user): $cwd" >&2
+      fi
+      ;;
+    *) echo "remshel-login: ignoring non-absolute cwd: $cwd" >&2 ;;
+  esac
+fi
+cd "$start" 2>/dev/null || cd "$home" 2>/dev/null || cd /
 
 # `-l` makes the shell a login shell (argv[0] prefixed with '-').
 exec -l "$sh"

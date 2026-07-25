@@ -14,16 +14,18 @@ import (
 // Recorder writes a full, replayable transcript of a session (input AND output) to a
 // JSONL file under <stateDir>/sessions/<user>/. Files are owned by the remshel service
 // account and mode 0600 — the session user cannot read or tamper with their own
-// recording. The full audit is mandatory: a session that cannot be recorded is refused.
+// recording. The full audit is mandatory: a session that cannot be recorded is refused,
+// and a session whose recording FAILS mid-flight is killed (see Err).
 //
 // The transcript is an append-only, passive audit pool: the recorder only serialises and
 // appends bytes, it never interprets the shell I/O it stores. Two data-integrity
 // invariants make every access atomic and the store consistently well-formed:
 //
-//   - Atomic append: the file is opened O_APPEND and each record is written in a single
-//     write, so every JSONL line lands whole at end-of-file — no torn or interleaved line
-//     is ever observable. The event timestamp is captured under the same lock as the
-//     append, so timestamp order equals file order (monotonic, replay-correct).
+//   - Atomic append: each session gets its OWN file, opened O_APPEND, and each record is
+//     written in a single write, so every JSONL line lands whole at end-of-file — no torn
+//     or interleaved line is ever observable. The event timestamp is captured under the
+//     same lock as the append, so timestamp order equals file order (monotonic,
+//     replay-correct).
 //   - Sealed once: Close writes the terminal "end" record and closes the file as one
 //     atomic, idempotent step, after which every further write is a no-op. Nothing can be
 //     appended after "end", so the transcript always ends in a well-formed state.
@@ -33,16 +35,29 @@ import (
 //	{"type":"header","version":1,"user":"alice","shell":"/bin/bash","rows":24,"cols":80,"startedAt":"..."}
 //	{"t":12,"dir":"o","b":"<base64>"}   // bytes from the shell (output)
 //	{"t":15,"dir":"i","b":"<base64>"}   // bytes to the shell (input/keystrokes)
+//	{"type":"attach","t":900,"from":"10.0.0.5:5122","takeover":false}
 //	{"type":"end","t":98213}
+//
+// A session now outlives any single WebSocket, so lifecycle lines (attach/detach/resize/
+// kill/exit) are recorded too — the transcript must still say who was at the keyboard when.
+// The scrollback replayed to a re-attaching client is NOT re-recorded: those bytes are
+// already in the transcript from when the shell first produced them.
 //
 // NOTE: input capture includes everything typed, which may contain secrets entered at
 // prompts (e.g. a sudo password). Recordings are access-restricted accordingly.
 type Recorder struct {
-	mu    sync.Mutex
-	f     *os.File
-	name  string
-	start time.Time
+	mu      sync.Mutex
+	f       *os.File
+	start   time.Time
+	written int64 // bytes of transcript written so far
+	max     int64 // cap; 0 = unlimited
+	closed  bool
+	err     error // first write error (or ErrRecordFull) — makes the recorder fail-closed
 }
+
+// ErrRecordFull means the transcript hit REMSHEL_MAX_RECORD_BYTES. The session is ended:
+// a shell that can no longer be recorded must not keep running.
+var ErrRecordFull = errors.New("session transcript is full")
 
 // NewRecorder opens a fresh transcript file for the session.
 func NewRecorder(stateDir, username, shell string, rows, cols uint16) (*Recorder, error) {
@@ -57,11 +72,11 @@ func NewRecorder(stateDir, username, shell string, rows, cols uint16) (*Recorder
 	// same instant, so we disambiguate on collision rather than refuse an otherwise-valid
 	// session (the audit itself has not failed).
 	base := start.UTC().Format("20060102T150405.000000000Z")
-	f, full, err := openUniqueTranscript(udir, base)
+	f, _, err := openUniqueTranscript(udir, base)
 	if err != nil {
 		return nil, err
 	}
-	r := &Recorder{f: f, name: full, start: start}
+	r := &Recorder{f: f, start: start, max: envBytes("REMSHEL_MAX_RECORD_BYTES", 64<<20)}
 	r.write(map[string]any{
 		"type":      "header",
 		"version":   1,
@@ -71,6 +86,12 @@ func NewRecorder(stateDir, username, shell string, rows, cols uint16) (*Recorder
 		"cols":      cols,
 		"startedAt": start.UTC().Format(time.RFC3339Nano),
 	})
+	if err := r.Err(); err != nil {
+		// Never hand back a half-open recorder: the caller refuses the session and drops it, so
+		// this is the only place that can still close the file.
+		r.Close()
+		return nil, err
+	}
 	return r, nil
 }
 
@@ -115,49 +136,92 @@ func (r *Recorder) Event(dir string, b []byte) {
 	})
 }
 
+// Meta records a lifecycle line (attach, detach, resize, kill, exit, …). Like Event it
+// stamps and appends under one lock, so the lifecycle line lands in timestamp order too.
+func (r *Recorder) Meta(typ string, fields map[string]any) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ev := map[string]any{"type": typ, "t": time.Since(r.start).Milliseconds()}
+	for k, v := range fields {
+		ev[k] = v
+	}
+	r.writeLocked(ev)
+}
+
+// Err reports the first failure that made the transcript incomplete (write error or the
+// size cap). Non-nil means the audit invariant is broken and the session must be killed.
+func (r *Recorder) Err() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
+}
+
 // Close seals the transcript: it writes the terminal "end" record and closes the file as
-// one atomic, idempotent step. Safe on a nil receiver and safe to call more than once.
+// one atomic, idempotent step, after which every further write is a no-op. Safe on a nil
+// receiver and safe to call more than once. The file handle is kept (never nil'd) so Path
+// still resolves after close.
 func (r *Recorder) Close() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f == nil {
-		return // already sealed
+	if r.closed {
+		return
 	}
 	r.writeLocked(map[string]any{"type": "end", "t": time.Since(r.start).Milliseconds()})
+	r.closed = true // any later write is now a no-op: nothing lands after "end".
 	_ = r.f.Close()
-	r.f = nil // any later write is now a no-op: nothing lands after "end".
 }
 
-// Path returns the transcript file path (for logging). Immutable for the recorder's life.
+// Path returns the transcript file path (for logging). Immutable for the recorder's life
+// and valid even after Close (os.File keeps its name once the fd is closed).
 func (r *Recorder) Path() string {
 	if r == nil {
 		return ""
 	}
-	return r.name
+	return r.f.Name()
 }
 
-// write appends one record, taking the lock.
+// write appends one record, taking the lock. Used for records the caller builds without a
+// timestamp of their own (the header); Event/Meta stamp under the lock and call writeLocked.
 func (r *Recorder) write(v any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.writeLocked(v)
 }
 
-// writeLocked appends one JSONL record. The caller must hold r.mu. Once the transcript is
-// sealed (r.f == nil) it is a no-op, so no record is ever written after the "end" marker.
+// writeLocked appends one JSONL line. The caller MUST hold r.mu. It is fail-closed: the
+// FIRST error (a full disk, an I/O error, the size cap) is remembered and surfaced via Err,
+// so the session can be ended rather than continue unrecorded. Once failed or sealed,
+// further lines are dropped, so nothing is ever written after the "end" marker.
+//
+// One record == one Write of the whole JSON line (newline included). With O_APPEND and a
+// single writer per file, that append is atomic: every line lands whole at end-of-file, no
+// torn or interleaved record is ever observable.
 func (r *Recorder) writeLocked(v any) {
-	if r.f == nil {
+	if r.closed || r.err != nil {
 		return
 	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	// One record == one Write of the whole JSON line (newline included). Under r.mu, with a
-	// single writer per file, that append is atomic: every line lands whole at end-of-file,
-	// no torn or interleaved record is ever observable.
-	_, _ = r.f.Write(append(b, '\n'))
+	line := append(b, '\n')
+	if r.max > 0 && r.written+int64(len(line)) > r.max {
+		r.err = ErrRecordFull
+		_, _ = r.f.Write([]byte(`{"type":"truncated"}` + "\n"))
+		return
+	}
+	n, err := r.f.Write(line)
+	r.written += int64(n)
+	if err != nil {
+		r.err = err
+	}
 }
