@@ -31,7 +31,8 @@ function readFullscreen(): boolean {
 
 // The remshel console. Whether the shell is available is read from the backend's `status`
 // (which reads the user's login shell — the single source of truth). When enabled, it mounts
-// the SDK Terminal, which bridges a WebSocket to a login shell running AS this user.
+// the SDK Terminal, which bridges a WebSocket to a login shell running AS this user. All
+// user-facing text comes from the shared @holistic/ui i18n engine (see ./i18n).
 //
 // Fullscreen expands the terminal to fill the whole content area (edge-to-edge, full height).
 // The service tabs live in the shell sidebar, outside this region, so they stay reachable —
@@ -58,7 +59,11 @@ export function Console({ api, ui }: ServiceContextProps) {
   if (!status.data.enabled) {
     return (
       <Panel className="p-6">
-        <EmptyState icon={<TerminalIcon />} title={t('remshel.disabledTitle')} description={t('remshel.disabledDesc')} />
+        <EmptyState
+          icon={<TerminalIcon />}
+          title={t('remshel.disabledTitle')}
+          description={t('remshel.disabledDesc')}
+        />
       </Panel>
     );
   }
@@ -69,7 +74,7 @@ export function Console({ api, ui }: ServiceContextProps) {
         <Stack gap={1}>
           <Stack direction="row" align="center" gap={2}>
             <Text variant="subhead" weight="semibold">
-              {t('remshel.title')}
+              {t('service.remshel')}
             </Text>
             <Badge variant="neutral">{status.data.user}</Badge>
             <Badge variant="neutral">{status.data.shell}</Badge>
@@ -106,9 +111,9 @@ export function Console({ api, ui }: ServiceContextProps) {
           <Terminal
             url={api.url('pty')}
             height={fullscreen ? '100%' : '70vh'}
-            onError={(m) => ui.toast({ title: t('remshel.shellError'), description: m, variant: 'error' })}
+            onError={(m) => ui.toast({ title: t('remshel.errorToast'), description: m, variant: 'error' })}
             onClose={({ code, reason }) =>
-              setEnded(reason ? t('remshel.closedWithReason', { reason }) : t('remshel.closedWithCode', { code }))
+              setEnded(reason ? t('remshel.closedReason', { reason }) : t('remshel.closedCode', { code }))
             }
           />
         )}
