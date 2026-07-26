@@ -1,4 +1,4 @@
-import { TerminalIcon, type HolisticUser, type ServicePlugin } from '@holistic/ui';
+import { TerminalIcon, type HolisticUser, type ServicePlugin } from '@holisdk/ui';
 import { Console } from './Console';
 import './i18n';
 

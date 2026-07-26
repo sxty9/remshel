@@ -18,7 +18,7 @@ import {
   cn,
   useLiveQuery,
   type ServiceContextProps,
-} from '@holistic/ui';
+} from '@holisdk/ui';
 import {
   CLOSE_EXITED,
   CLOSE_REPLACED,

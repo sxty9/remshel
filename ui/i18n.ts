@@ -7,7 +7,7 @@
 // Only remshel's OWN console strings live here. The rights-manifest labels (the
 // `rights.*.remshel.*` keys) are owned by privleg's catalog i18n — the single access point
 // for rights localization — so they are deliberately NOT duplicated here.
-import { registerMessages } from '@holistic/ui';
+import { registerMessages } from '@holisdk/ui';
 
 registerMessages({
   'en-US': {
