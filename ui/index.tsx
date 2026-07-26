@@ -1,11 +1,11 @@
-import { TerminalIcon, type HolisticUser, type ServicePlugin } from '@holistic/ui';
+import { TerminalIcon, type ServicePlugin, type SessionUser } from '@holisdk/ui';
 import { Console } from './Console';
 import './i18n';
 
 // Visible only to users who actually have shell access. remshel's right is the user's Linux
 // login shell — a shell-type right with NO backing group — surfaced on the user as
 // `shellEnabled`, so the default hp_<id>_* sidebar gate can't apply here. Admins always see it.
-function canSeeRemshel(user: HolisticUser): boolean {
+function canSeeRemshel(user: SessionUser): boolean {
   return user.isAdmin || user.shellEnabled === true;
 }
 
