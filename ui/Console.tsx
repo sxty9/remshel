@@ -17,8 +17,10 @@ import {
   XIcon,
   cn,
   useLiveQuery,
+  useT,
   type ServiceContextProps,
-} from '@holistic/ui';
+  type TranslateFn,
+} from '@holisdk/ui';
 import {
   CLOSE_EXITED,
   CLOSE_REPLACED,
@@ -51,21 +53,21 @@ const activeKey = (username: string) => `remshel.activeSession.${username}`;
 // failure as "you have too many sessions" sends the user hunting for tabs that do not exist. The
 // daemon answers with an HTTP status for each case (and the shell SDK surfaces it on the error),
 // so translate that, and only fall back to the daemon's own text when we do not recognise it.
-function errorText(e: unknown, max: number): string {
+function errorText(t: TranslateFn, e: unknown, max: number): string {
   const status = typeof e === 'object' && e !== null && 'status' in e ? Number((e as { status: unknown }).status) : 0;
   switch (status) {
     case 409:
-      return `Du hast bereits ${max} Sitzungen offen. Schließe eine, um eine neue zu öffnen.`;
+      return t('remshel.errTooMany', { max });
     case 403:
-      return 'Für dein Konto ist keine Login-Shell freigegeben.';
+      return t('remshel.errNoShell');
     case 503:
-      return 'Der Shell-Dienst startet gerade neu. Versuch es in ein paar Sekunden noch einmal.';
+      return t('remshel.errRestarting');
     case 404:
       // The daemon has no session routes: the backend was not rebuilt after the update, so it is
       // older than this dashboard. Nothing the user can click will fix that — say so plainly.
-      return 'Der Shell-Dienst läuft in einer älteren Version und kennt noch keine Sitzungen. Der Daemon muss neu gebaut und neu gestartet werden (sudo ./service setup).';
+      return t('remshel.errOutdated');
     default:
-      return e instanceof Error && e.message ? e.message : 'Unbekannter Fehler.';
+      return e instanceof Error && e.message ? e.message : t('remshel.errUnknown');
   }
 }
 
@@ -86,6 +88,7 @@ function writeActive(username: string, id: string): void {
 }
 
 export function Console({ api, ui, user }: ServiceContextProps) {
+  const t = useT();
   const status = useLiveQuery<ShellStatus>(() => api.get<ShellStatus>('status'), 15000);
 
   // The tab list is OWNED here, never polled: a poll in flight during a create/close would
@@ -99,7 +102,7 @@ export function Console({ api, ui, user }: ServiceContextProps) {
   const [renaming, setRenaming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null); // why the tab list could not be loaded
-  const [bootTry, setBootTry] = useState(0); // a real dep, so "Erneut versuchen" can re-arm the effect
+  const [bootTry, setBootTry] = useState(0); // a real dep, so "Try again" can re-arm the effect
   const [focusNonce, setFocusNonce] = useState(0);
 
   const alive = useRef(true);
@@ -165,12 +168,12 @@ export function Console({ api, ui, user }: ServiceContextProps) {
           setBootError(null);
         }
       } catch (e) {
-        if (alive.current) setBootError(errorText(e, max));
+        if (alive.current) setBootError(errorText(t, e, max));
       } finally {
         booting.current = false;
       }
     })();
-  }, [status.data?.enabled, bootTry, sessions, api, apply, max]);
+  }, [status.data?.enabled, bootTry, sessions, api, apply, max, t]);
 
   // Keep activeId inside the list at all times. Everything downstream keys off it — which tab is
   // highlighted, which Terminal is mounted, which one is visible — so an id that is not in the list
@@ -209,29 +212,29 @@ export function Console({ api, ui, user }: ServiceContextProps) {
       setActiveId(created.id);
       void refresh(); // best-effort reconcile (picks up `max` and other windows' tabs)
     } catch (e) {
-      ui.toast({ title: 'Neue Sitzung nicht möglich', description: errorText(e, max), variant: 'error' });
+      ui.toast({ title: t('remshel.newSessionFailed'), description: errorText(t, e, max), variant: 'error' });
     } finally {
       if (alive.current) setBusy(false);
     }
-  }, [api, refresh, ui, max]);
+  }, [api, refresh, ui, max, t]);
 
   const closeTab = useCallback(
     async (s: SessionMeta) => {
       const ok = await ui.confirm({
-        title: `„${s.title}“ schließen?`,
-        description: 'Die Shell wird beendet. Laufende Programme in dieser Sitzung werden abgebrochen.',
+        title: t('remshel.closeConfirmTitle', { title: s.title }),
+        description: t('remshel.closeConfirmDesc'),
         danger: true,
-        confirmLabel: 'Schließen',
+        confirmLabel: t('remshel.close'),
       });
       if (!ok) return;
       try {
         await api.del(`sessions/${encodeURIComponent(s.id)}`);
       } catch (e) {
-        ui.toast({ title: 'Sitzung konnte nicht geschlossen werden', description: errorText(e, max), variant: 'error' });
+        ui.toast({ title: t('remshel.closeFailed'), description: errorText(t, e, max), variant: 'error' });
       }
       await refresh();
     },
-    [api, refresh, ui, max],
+    [api, refresh, ui, max, t],
   );
 
   const rename = useCallback(
@@ -242,11 +245,11 @@ export function Console({ api, ui, user }: ServiceContextProps) {
       try {
         await api.put(`sessions/${encodeURIComponent(id)}`, { title: trimmed });
       } catch (e) {
-        ui.toast({ title: 'Umbenennen fehlgeschlagen', description: errorText(e, max), variant: 'error' });
+        ui.toast({ title: t('remshel.renameFailed'), description: errorText(t, e, max), variant: 'error' });
       }
       await refresh();
     },
-    [api, refresh, ui, max],
+    [api, refresh, ui, max, t],
   );
 
   // A tab's socket ended. This runs on unmount too (the SDK closes the socket), so it only ever
@@ -276,7 +279,7 @@ export function Console({ api, ui, user }: ServiceContextProps) {
   const refocus = useCallback(() => setFocusNonce((n) => n + 1), []);
 
   if (!status.data) {
-    return status.loading ? <Spinner /> : <Text color="danger">Status konnte nicht geladen werden.</Text>;
+    return status.loading ? <Spinner /> : <Text color="danger">{t('remshel.statusError')}</Text>;
   }
 
   if (!status.data.enabled) {
@@ -284,8 +287,8 @@ export function Console({ api, ui, user }: ServiceContextProps) {
       <Panel className="p-6">
         <EmptyState
           icon={<TerminalIcon />}
-          title="Shell-Zugang ist deaktiviert"
-          description="Für dein Konto ist keine Login-Shell freigegeben. Ein Administrator kann die Shell-Freigabe unter „Rechte“ aktivieren."
+          title={t('remshel.disabledTitle')}
+          description={t('remshel.disabledDesc')}
         />
       </Panel>
     );
@@ -298,7 +301,7 @@ export function Console({ api, ui, user }: ServiceContextProps) {
       <Panel className="p-6">
         <EmptyState
           icon={<TerminalIcon />}
-          title="Sitzungen konnten nicht geladen werden"
+          title={t('remshel.bootErrorTitle')}
           description={bootError}
           action={
             <Button
@@ -309,7 +312,7 @@ export function Console({ api, ui, user }: ServiceContextProps) {
                 setBootTry((n) => n + 1);
               }}
             >
-              Erneut versuchen
+              {t('remshel.retry')}
             </Button>
           }
         />
@@ -330,14 +333,13 @@ export function Console({ api, ui, user }: ServiceContextProps) {
       <Stack gap={1}>
         <Stack direction="row" align="center" gap={2}>
           <Text variant="subhead" weight="semibold">
-            Remote Shell
+            {t('service.remshel')}
           </Text>
           <Badge variant="neutral">{status.data.user}</Badge>
           <Badge variant="neutral">{status.data.shell}</Badge>
         </Stack>
         <Text variant="footnote" color="secondary">
-          Läuft mit genau deinen Rechten. Die Sitzung wird vollständig aufgezeichnet und läuft weiter, wenn du
-          zwischendurch einen anderen Dienst öffnest.
+          {t('remshel.subtitle')}
         </Text>
       </Stack>
 
@@ -383,12 +385,12 @@ export function Console({ api, ui, user }: ServiceContextProps) {
                     iconLeft={<TerminalIcon className="h-4 w-4" />}
                     onClick={() => setActiveId(s.id)}
                     onDoubleClick={() => setRenaming(s.id)}
-                    title={`${s.title} — Doppelklick zum Umbenennen`}
+                    title={t('remshel.tabHint', { title: s.title })}
                   >
                     {s.title}
                   </Button>
                 )}
-                <IconButton size="sm" label={`„${s.title}“ schließen`} onClick={() => void closeTab(s)}>
+                <IconButton size="sm" label={t('remshel.closeTab', { title: s.title })} onClick={() => void closeTab(s)}>
                   <XIcon className="h-4 w-4" />
                 </IconButton>
               </Stack>
@@ -396,7 +398,7 @@ export function Console({ api, ui, user }: ServiceContextProps) {
           })}
           <IconButton
             size="sm"
-            label={sessions.length >= max ? `Höchstens ${max} Sitzungen gleichzeitig` : 'Neue Sitzung'}
+            label={sessions.length >= max ? t('remshel.maxReached', { max }) : t('remshel.newSession')}
             disabled={busy || sessions.length >= max}
             onClick={() => void newTab()}
           >
@@ -414,8 +416,8 @@ export function Console({ api, ui, user }: ServiceContextProps) {
           <Panel className="flex h-full items-center justify-center">
             <EmptyState
               icon={<TerminalIcon />}
-              title="Keine Sitzung offen"
-              description="Öffne eine neue Shell-Sitzung."
+              title={t('remshel.noSessionTitle')}
+              description={t('remshel.noSessionDesc')}
               action={
                 // `loading` also disables the button (SDK): without it an impatient double-click
                 // here starts — and audit-records — a second login shell nobody asked for.
@@ -426,7 +428,7 @@ export function Console({ api, ui, user }: ServiceContextProps) {
                   iconLeft={<PlusIcon className="h-4 w-4" />}
                   onClick={() => void newTab()}
                 >
-                  Neue Sitzung
+                  {t('remshel.newSession')}
                 </Button>
               }
             />
@@ -454,22 +456,18 @@ export function Console({ api, ui, user }: ServiceContextProps) {
                   key={`${s.id}:${epochs[s.id] ?? 0}`}
                   url={api.url(`pty?session=${encodeURIComponent(s.id)}`)}
                   height="100%"
-                  onError={(m) => ui.toast({ title: `Shell-Fehler (${s.title})`, description: m, variant: 'error' })}
+                  onError={(m) => ui.toast({ title: t('remshel.errorToast', { title: s.title }), description: m, variant: 'error' })}
                   onClose={({ code: c }) => onSocketClose(s.id, epochs[s.id] ?? 0, c)}
                 />
               ) : (
                 <Panel className="flex h-full items-center justify-center">
                   <EmptyState
                     icon={<TerminalIcon />}
-                    title={code === CLOSE_REPLACED ? 'In einem anderen Fenster geöffnet' : 'Verbindung getrennt'}
-                    description={
-                      code === CLOSE_REPLACED
-                        ? 'Diese Sitzung wird gerade in einem anderen Fenster verwendet. Du kannst sie hier übernehmen.'
-                        : 'Die Sitzung läuft weiter. Verbinde dich neu, um wieder mitzuschreiben.'
-                    }
+                    title={code === CLOSE_REPLACED ? t('remshel.replacedTitle') : t('remshel.lostTitle')}
+                    description={code === CLOSE_REPLACED ? t('remshel.replacedDesc') : t('remshel.lostDesc')}
                     action={
                       <Button variant="primary" size="sm" onClick={() => reconnect(s.id)}>
-                        {code === CLOSE_REPLACED ? 'Hier übernehmen' : 'Neu verbinden'}
+                        {code === CLOSE_REPLACED ? t('remshel.takeOver') : t('remshel.reconnect')}
                       </Button>
                     }
                   />

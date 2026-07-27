@@ -1,7 +1,7 @@
 # holistic-service-template
 
 A starting point for a **holistic service**: a Go backend behind the holistic Caddy proxy
-plus a dashboard plugin built on the **`@holistic/ui`** SDK (consumed, never vendored). The
+plus a dashboard plugin built on the **`@holisdk/ui`** SDK (consumed, never vendored). The
 example ships a working **rights interface** that `privleg` can configure per user.
 
 ```
@@ -20,7 +20,7 @@ Browser ── https://holistic.local (Caddy, same-origin) ─┐
 ## Prerequisites
 
 The [holistic](https://github.com/sxty9/holistic) repo must be present **as a sibling**
-(`../holistic`) with the dashboard installed — it provides the `@holistic/ui` SDK and the
+(`../holistic`) with the dashboard installed — it provides the `@holisdk/ui` SDK and the
 SPA that bundles this plugin.
 
 ```
@@ -84,7 +84,7 @@ ln -sfn "$PWD/ui" ../holistic/frontend/external/remshel
 ( cd ../holistic/frontend && pnpm --filter @holistic/app dev )   # http://localhost:5173
 ```
 
-UI imports are restricted to `@holistic/ui` + `react` (enforced by holistic's
+UI imports are restricted to `@holisdk/ui` + `react` (enforced by holistic's
 `eslint.services.cjs` at SPA build time).
 
 ## Layout
@@ -97,7 +97,7 @@ backend/                    Go daemon (remsheld)
   internal/auth/              shared-JWT validation + live group/admin resolution + CSRF
   internal/rights/            the hp_* group(s) this service declares
   internal/api/               HTTP routes under /api/services/remshel/
-ui/                         @holistic/ui plugin (linked into holistic/frontend/external/<id>)
+ui/                         @holisdk/ui plugin (linked into holistic/frontend/external/<id>)
 ```
 
 ### Going further: privileged actions
