@@ -40,8 +40,28 @@ func main() {
 	// daemon: a shell must not run on without the recorder that is auditing it.
 	mgr := shell.NewManager(stateDir())
 
+	// The registry owns every HOSTED session: one another holistic service is running and
+	// remshel shows — watched by whoever holds the right that service named, written into by
+	// whoever holds its second one. Their records outlive the daemon, so a finished session
+	// stays readable; the live sessions do not, for the same reason shells do not.
+	// v.MayHold is how the registry re-reads a watcher's right while they are watching: a right
+	// taken away has to end the watching, not merely refuse the next attach.
+	hosted := shell.NewHostedRegistry(stateDir(), v.MayHold)
+
+	// Providers authenticate as SERVICES, with a shared secret rather than a user session. An
+	// instance that configures none simply serves shells: the hosted surface stays shut, and
+	// says so, rather than standing open.
+	provSecret, err := auth.LoadProviderSecret()
+	if err != nil {
+		log.Fatalf("remsheld: provider secret: %v", err)
+	}
+	prov := auth.NewProviderAuth(provSecret)
+	if !prov.Configured() {
+		log.Print("remsheld: no provider secret configured — hosted sessions are disabled")
+	}
+
 	srv := &http.Server{
-		Handler:           api.New(v, mgr).Handler(),
+		Handler:           api.New(v, mgr, hosted, prov).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -67,6 +87,8 @@ func main() {
 	// Shutdown does not touch hijacked connections, so it closes no WebSocket and ends no
 	// shell. The manager does both, and gives every transcript its end marker.
 	mgr.Shutdown()
+	// Hosted sessions end here too — their providers keep running, they merely lose the window.
+	hosted.Shutdown()
 	log.Print("remsheld stopped")
 }
 

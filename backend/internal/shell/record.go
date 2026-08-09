@@ -59,10 +59,44 @@ type Recorder struct {
 // a shell that can no longer be recorded must not keep running.
 var ErrRecordFull = errors.New("session transcript is full")
 
-// NewRecorder opens a fresh transcript file for the session.
+// NewRecorder opens a fresh transcript file for a login-shell session.
 func NewRecorder(stateDir, username, shell string, rows, cols uint16) (*Recorder, error) {
-	udir := filepath.Join(stateDir, "sessions", username)
-	if err := os.MkdirAll(udir, 0o700); err != nil {
+	return openRecorder(filepath.Join(stateDir, "sessions", username), func(start time.Time) map[string]any {
+		return map[string]any{
+			"type":      "header",
+			"version":   1,
+			"user":      username,
+			"shell":     shell,
+			"rows":      rows,
+			"cols":      cols,
+			"startedAt": start.UTC().Format(time.RFC3339Nano),
+		}
+	})
+}
+
+// NewHostedRecorder opens a fresh transcript for a HOSTED session — one whose bytes come from
+// a provider service rather than from a PTY remshel started (see hosted.go). It is the same
+// pool with the same invariants; only the header differs, because there is no login shell to
+// name and the session belongs to a service rather than to the user at the keyboard.
+func NewHostedRecorder(stateDir, provider, id, title string) (*Recorder, error) {
+	return openRecorder(filepath.Join(stateDir, "hosted", provider), func(start time.Time) map[string]any {
+		return map[string]any{
+			"type":      "header",
+			"version":   1,
+			"hosted":    true,
+			"id":        id,
+			"provider":  provider,
+			"title":     title,
+			"startedAt": start.UTC().Format(time.RFC3339Nano),
+		}
+	})
+}
+
+// openRecorder is the one way a transcript comes into being: create the directory, mint a file
+// nothing else can be writing, stamp the header, and refuse the whole recorder if that already
+// failed. Both kinds of session share it so both inherit the same audit invariants.
+func openRecorder(dir string, header func(time.Time) map[string]any) (*Recorder, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	start := time.Now()
@@ -72,20 +106,12 @@ func NewRecorder(stateDir, username, shell string, rows, cols uint16) (*Recorder
 	// same instant, so we disambiguate on collision rather than refuse an otherwise-valid
 	// session (the audit itself has not failed).
 	base := start.UTC().Format("20060102T150405.000000000Z")
-	f, _, err := openUniqueTranscript(udir, base)
+	f, _, err := openUniqueTranscript(dir, base)
 	if err != nil {
 		return nil, err
 	}
 	r := &Recorder{f: f, start: start, max: envBytes("REMSHEL_MAX_RECORD_BYTES", 64<<20)}
-	r.write(map[string]any{
-		"type":      "header",
-		"version":   1,
-		"user":      username,
-		"shell":     shell,
-		"rows":      rows,
-		"cols":      cols,
-		"startedAt": start.UTC().Format(time.RFC3339Nano),
-	})
+	r.write(header(start))
 	if err := r.Err(); err != nil {
 		// Never hand back a half-open recorder: the caller refuses the session and drops it, so
 		// this is the only place that can still close the file.
@@ -132,6 +158,27 @@ func (r *Recorder) Event(dir string, b []byte) {
 	r.writeLocked(map[string]any{
 		"t":   time.Since(r.start).Milliseconds(),
 		"dir": dir,
+		"b":   enc,
+	})
+}
+
+// Spoken records input that a NAMED person put into the session. A login shell needs no such
+// line — its only writer is the one user the session belongs to, so "dir":"i" already says who.
+// A hosted session is watched by several people and written into by those among them who hold
+// the speak right, so the transcript would otherwise record words with no author. This is the
+// audit trail behind "a run somebody wrote into says who": the words themselves live in the same
+// pool as the rest of the session, not in a separate note about it.
+func (r *Recorder) Spoken(by string, b []byte) {
+	if r == nil || len(b) == 0 {
+		return
+	}
+	enc := base64.StdEncoding.EncodeToString(b)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.writeLocked(map[string]any{
+		"t":   time.Since(r.start).Milliseconds(),
+		"dir": "i",
+		"by":  by,
 		"b":   enc,
 	})
 }

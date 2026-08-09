@@ -53,6 +53,13 @@ USERS_GROUP="${SERVICE_USERS_GROUP:-smbusers}"
 # Directory roots a provider may open the shell in (colon-list, e.g. DevLab workspaces).
 # Empty ⇒ standalone: the shell always opens in the user's $HOME.
 ALLOWED_CWD_ROOTS="${SERVICE_ALLOWED_CWD_ROOTS:-}"
+# HOSTED SESSIONS — a session another holistic service RUNS and remshel shows (watched by
+# whoever holds the right that service names, written into by whoever holds its second one).
+# The calling service authenticates as a service, with this shared secret; it is minted on
+# setup and readable by the group below, which is how an instance decides WHICH services may
+# host a session here. Empty group ⇒ no provider on this instance and the surface stays shut.
+PROVIDER_SECRET_FILE="/etc/holistic/${SERVICE_ID:-service}-provider-secret"
+PROVIDER_GROUP="${SERVICE_PROVIDER_GROUP:-}"
 
 # ── output ────────────────────────────────────────────────────────────────────────
 log()  { [ "${SERVICE_QUIET:-0}" = "1" ] || printf '[%s] %s\n' "${SERVICE_ID:-service}" "$*"; }
@@ -154,6 +161,11 @@ StateDirectory=${SERVICE_ID}
 #   Environment=REMSHEL_SESSION_TTL=30m         how long a DETACHED session stays alive
 #   Environment=REMSHEL_SCROLLBACK_BYTES=262144 replayed on re-attach, per session
 #   Environment=REMSHEL_MAX_RECORD_BYTES=67108864  transcript cap; the session ends when full
+#   Environment=REMSHEL_MAX_HOSTED=32           hosted sessions open at once, all providers
+#   Environment=REMSHEL_MAX_WATCHERS=16         people watching ONE hosted session at once
+# Where the shared provider secret lives. Absent ⇒ hosted sessions are off, and the daemon
+# says so at startup rather than leaving the surface open.
+Environment=REMSHEL_PROVIDER_SECRET_FILE=$PROVIDER_SECRET_FILE
 ${ALLOWED_CWD_ROOTS:+Environment=REMSHEL_ALLOWED_CWD_ROOTS=$ALLOWED_CWD_ROOTS
 }ExecStart=$DAEMON_BIN --listen 127.0.0.1:$SERVICE_PORT
 Restart=on-failure
@@ -275,6 +287,32 @@ grant_secret_access() {
   chmod 0640 "$HOLISTIC_SECRET_FILE"              # scoped to the holistic + service accounts
 }
 
+# The shared secret a PROVIDER authenticates with — another holistic service handing remshel a
+# session to show. It is minted here once and never regenerated, because rewriting it would cut
+# off every provider already configured against it.
+#
+# Which services may host a session on this instance is decided by ONE thing: membership in
+# SERVICE_PROVIDER_GROUP, which is what the file is readable by. Without that group nothing can
+# read the secret, the daemon reports the surface as off, and remshel serves shells only.
+grant_provider_secret() {
+  if [ -z "$PROVIDER_GROUP" ]; then
+    log "no provider group configured — hosted sessions stay off (set SERVICE_PROVIDER_GROUP to enable)"
+    rm -f "$PROVIDER_SECRET_FILE"
+    return 0
+  fi
+  getent group "$PROVIDER_GROUP" >/dev/null || groupadd -f "$PROVIDER_GROUP"
+  if [ ! -s "$PROVIDER_SECRET_FILE" ]; then
+    log "minting the provider secret..."
+    # Written atomically at 0600 first, so it is never briefly world-readable while it is
+    # being created; the group is widened only once the full value is on disk.
+    head -c 48 /dev/urandom | base64 -w0 | atomic_write "$PROVIDER_SECRET_FILE" 0600 root:root
+  fi
+  chgrp "$PROVIDER_GROUP" "$PROVIDER_SECRET_FILE"
+  chmod 0640 "$PROVIDER_SECRET_FILE"
+  usermod -aG "$PROVIDER_GROUP" "$SERVICE_USER"   # the daemon has to read its own secret
+  log "hosted sessions enabled — providers in group '$PROVIDER_GROUP' may open one"
+}
+
 # ── commands ────────────────────────────────────────────────────────────────────────
 cmd_init() {
   local name="${1:-}" old="myservice"
@@ -324,6 +362,9 @@ cmd_setup() {
 
   log "granting read on the shared JWT secret..."
   grant_secret_access
+
+  log "provider secret (hosted sessions)..."
+  grant_provider_secret
 
   log "installing login wrapper + sudoers (drop into the user's own shell)..."
   install_shell_wrapper
