@@ -85,8 +85,12 @@ var (
 // writes, which would take the daemon and every other user's shell down with it. Anyone who
 // wants the connection gone calls evict and moves on.
 type client struct {
-	conn   *websocket.Conn
-	out    chan []byte // never closed: the pump may still hold a reference to it
+	conn *websocket.Conn
+	out  chan []byte // never closed: the pump may still hold a reference to it
+	// ctrl carries JSON control frames (the {"type":"error"} the SDK terminal understands).
+	// It is a separate queue rather than a tagged one so a message ABOUT the session — "you
+	// may watch but not write" — is never stuck behind a backlog of session output.
+	ctrl   chan []byte
 	quit   chan struct{}
 	once   sync.Once
 	code   atomic.Int32
@@ -97,7 +101,12 @@ type client struct {
 }
 
 func newClient(conn *websocket.Conn) *client {
-	return &client{conn: conn, out: make(chan []byte, outBuffer), quit: make(chan struct{})}
+	return &client{
+		conn: conn,
+		out:  make(chan []byte, outBuffer),
+		ctrl: make(chan []byte, 8),
+		quit: make(chan struct{}),
+	}
 }
 
 // evict asks the writer goroutine to shut this connection down with a close code. Safe to
@@ -126,6 +135,11 @@ func (c *client) writeLoop() {
 		select {
 		case b := <-c.out:
 			if !send(websocket.BinaryMessage, b) {
+				c.evict(CloseResync, "write failed")
+				return
+			}
+		case b := <-c.ctrl:
+			if !send(websocket.TextMessage, b) {
 				c.evict(CloseResync, "write failed")
 				return
 			}

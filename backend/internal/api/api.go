@@ -40,23 +40,39 @@ const (
 	version = "0.2.0"
 )
 
-// Server wires the session verifier, the shell-session manager and the WS upgrader.
+// Server wires the session verifier, the shell-session manager, the hosted-session registry
+// and the two WS upgraders.
 type Server struct {
 	v        *auth.Verifier
 	mgr      *shell.Manager
+	hosted   *shell.HostedRegistry
+	prov     *auth.ProviderAuth
 	upgrader websocket.Upgrader
+	// feedUpgrader serves the provider's end of a hosted session. It is a separate upgrader
+	// for one reason: its origin guard is the OPPOSITE one. A browser terminal must come from
+	// this origin; a provider must not come from a browser at all.
+	feedUpgrader websocket.Upgrader
 }
 
-// New builds a server around a session manager (which owns the audit state dir).
-func New(v *auth.Verifier, mgr *shell.Manager) *Server {
+// New builds a server around a session manager (which owns the audit state dir), the hosted
+// registry and the provider check.
+func New(v *auth.Verifier, mgr *shell.Manager, hosted *shell.HostedRegistry, prov *auth.ProviderAuth) *Server {
 	return &Server{
-		v:   v,
-		mgr: mgr,
+		v:      v,
+		mgr:    mgr,
+		hosted: hosted,
+		prov:   prov,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:   4096,
 			WriteBufferSize:  4096,
 			HandshakeTimeout: 10 * time.Second,
 			CheckOrigin:      sameOrigin,
+		},
+		feedUpgrader: websocket.Upgrader{
+			ReadBufferSize:   4096,
+			WriteBufferSize:  4096,
+			HandshakeTimeout: 10 * time.Second,
+			CheckOrigin:      noOrigin,
 		},
 	}
 }
@@ -73,6 +89,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT "+base+"sessions/{id}", s.guardCSRF(s.renameSession))
 	mux.HandleFunc("DELETE "+base+"sessions/{id}", s.guardCSRF(s.deleteSession))
 	mux.HandleFunc("GET "+base+"pty", s.pty) // WebSocket upgrade; authenticates internally
+
+	// Hosted sessions (hosted.go): a session another service runs and remshel shows. The
+	// provider's two routes carry the shared provider secret; the viewer's two carry the
+	// holistic session, and there is deliberately no third route for WATCHING one — that
+	// happens on GET pty above, the terminal endpoint remshel already had.
+	mux.HandleFunc("POST "+base+"hosted", s.guardProvider(s.openHosted))
+	mux.HandleFunc("GET "+base+"hosted/{id}/feed", s.guardProvider(s.hostedFeed))
+	mux.HandleFunc("GET "+base+"hosted/{id}", s.guard(s.hostedSession))
+	mux.HandleFunc("GET "+base+"hosted/{id}/transcript", s.guard(s.hostedTranscript))
 	mux.HandleFunc("GET "+base+"health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
@@ -235,12 +260,21 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, u *auth.U
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// pty upgrades to a WebSocket and bridges it to a shell running as the caller.
+// pty upgrades to a WebSocket and bridges it to a session. It is the ONE place a browser
+// terminal is connected to anything, and it resolves all three kinds from the id alone:
 //
-// With ?session=<id> it attaches to one of the caller's own live sessions (and replays its
-// scrollback, so switching services and coming back restores the screen). Without one it
-// keeps the original behaviour for terminal PROVIDERS such as DevLab: a fresh shell,
-// optionally in a workspace directory, that dies with its connection.
+//	?session=<hosted id>  a session another service is running (hosted.go). The caller watches
+//	                      it, and writes into it only if they hold the provider's speak right.
+//	                      No login shell of their own is involved, so none is required.
+//	?session=<own id>     one of the caller's own live shells — replayed from its scrollback,
+//	                      so switching services and coming back restores the screen.
+//	(no session)          the original behaviour for terminal PROVIDERS such as DevLab: a fresh
+//	                      shell, optionally in a workspace directory, that dies with its
+//	                      connection.
+//
+// The order below is the security-relevant part. A hosted session is resolved FIRST and on its
+// own rights; only the two shell paths ask whether the caller is shell-entitled, because only
+// they open a shell. Watching a service's session is not shell access and must not require it.
 func (s *Server) pty(w http.ResponseWriter, r *http.Request) {
 	// Authenticate BEFORE upgrading. Target user = authenticated user, always.
 	u, err := s.v.User(r)
@@ -248,6 +282,12 @@ func (s *Server) pty(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "Not authenticated")
 		return
 	}
+	id := r.URL.Query().Get("session")
+	if h := s.hosted.Live(id); h != nil {
+		s.serveHostedViewer(w, r, u, h)
+		return
+	}
+
 	// Entitlement is re-read on every attach, not just at creation: privleg can revoke shell
 	// access while a session is sitting there detached.
 	sh, ok := s.entitled(w, u)
@@ -259,10 +299,12 @@ func (s *Server) pty(w http.ResponseWriter, r *http.Request) {
 		sess      *shell.Session
 		ephemeral bool
 	)
-	if id := r.URL.Query().Get("session"); id != "" {
+	if id != "" {
 		if sess = s.mgr.Get(u.Username, id); sess == nil {
-			// Unknown, foreign, already ended, or a provider's session: one uniform answer. The
-			// UI reacts by refetching its list, which drops the dead tab.
+			// Unknown, foreign, already ended, a provider's shell, or a hosted session that has
+			// finished: one uniform answer. A UI reacts by re-reading what exists — its tab list
+			// for a shell, the session's record for a hosted one, which stays readable after the
+			// live stream is gone.
 			writeErr(w, http.StatusNotFound, "No such session")
 			return
 		}

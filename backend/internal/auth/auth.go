@@ -7,6 +7,7 @@ package auth
 import (
 	"crypto/hmac"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -107,6 +108,24 @@ func (v *Verifier) User(r *http.Request) (*User, error) {
 		return nil, ErrNoSession
 	}
 	return &User{Username: sub, Groups: groups, IsAdmin: contains(groups, v.adminGroup)}, nil
+}
+
+// MayHold answers, for a user who is not making a request right now, whether they hold a
+// right — resolved live from the OS by the same rule Can applies to a request.
+//
+// It exists because a right can be taken away while somebody is in the middle of using it. A
+// connection that stays open for an hour was authorised once, at its start; anything that has
+// to keep honouring a revocation must be able to ask again, and this is how it asks.
+//
+// An account that cannot be resolved is an ERROR, never a "no". The caller acts on this answer
+// by cutting somebody off, and must not do that because a group lookup momentarily failed.
+func (v *Verifier) MayHold(username, group string) (bool, error) {
+	groups, exists := resolveGroups(username)
+	if !exists {
+		return false, fmt.Errorf("cannot resolve the groups of %q", username)
+	}
+	u := &User{Username: username, Groups: groups, IsAdmin: contains(groups, v.adminGroup)}
+	return u.Can(group), nil
 }
 
 // CheckCSRF enforces the double-submit guard: header X-CSRF-Token must equal the
